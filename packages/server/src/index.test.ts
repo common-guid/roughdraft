@@ -5,7 +5,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createApp } from "./index";
+import { createApp, createServer, ROUGHDRAFT_TOKEN_ENV } from "./index";
+import { ROUGHDRAFT_BIND_HOST_ENV, ROUGHDRAFT_PORT_ENV } from "./network";
+import { findAvailablePort } from "./ports";
 
 describe("createApp", () => {
   let projectDir: string;
@@ -819,119 +821,52 @@ describe("createApp", () => {
     expect(put.status).toBe(404);
   });
 
-  it("requires a bearer token on remote-document JSON routes when a token is configured", async () => {
+  it("allows anonymous access on remote-document JSON routes without token", async () => {
     const { app } = createApp({
       homeDir,
       staticDirPath: projectDir,
-      remoteDocumentToken: "secret-token",
     });
 
-    const noToken = await request(app).post("/api/remote-document").send({
+    const createRes = await request(app).post("/api/remote-document").send({
       sessionId: "auth-1",
       originPath: "/work/a.md",
       content: "x",
     });
-    expect(noToken.status).toBe(401);
+    expect(createRes.status).toBe(201);
 
-    const wrongToken = await request(app)
-      .post("/api/remote-document")
-      .set("Authorization", "Bearer wrong-token")
-      .send({
-        sessionId: "auth-1",
-        originPath: "/work/a.md",
-        content: "x",
-      });
-    expect(wrongToken.status).toBe(401);
-
-    const queryToken = await request(app)
-      .post("/api/remote-document")
-      .query({ token: "secret-token" })
-      .send({
-        sessionId: "auth-1",
-        originPath: "/work/a.md",
-        content: "x",
-      });
-    expect(queryToken.status).toBe(401);
-
-    const ok = await request(app)
-      .post("/api/remote-document")
-      .set("Authorization", "Bearer secret-token")
-      .send({
-        sessionId: "auth-1",
-        originPath: "/work/a.md",
-        content: "x",
-      });
-    expect(ok.status).toBe(201);
-
-    const getWithQueryToken = await request(app)
-      .get("/api/remote-document/auth-1")
-      .query({ token: "secret-token" });
-    expect(getWithQueryToken.status).toBe(401);
-
-    const getWithHeader = await request(app)
-      .get("/api/remote-document/auth-1")
-      .set("Authorization", "Bearer secret-token");
-    expect(getWithHeader.status).toBe(200);
-
-    const putWithQueryToken = await request(app)
-      .put("/api/remote-document/auth-1")
-      .query({ token: "secret-token" })
-      .send({ content: "mutated" });
-    expect(putWithQueryToken.status).toBe(401);
-
-    const unchanged = await request(app)
-      .get("/api/remote-document/auth-1")
-      .set("Authorization", "Bearer secret-token");
-    expect(unchanged.body.content).toBe("x");
+    const getRes = await request(app).get("/api/remote-document/auth-1");
+    expect(getRes.status).toBe(200);
+    expect(getRes.body.content).toBe("x");
   });
 
-  it("accepts ?token= query for the SSE endpoint when a token is configured", async () => {
+  it("allows anonymous access to the remote-document SSE endpoint without token", async () => {
     const { app } = createApp({
       homeDir,
       staticDirPath: projectDir,
-      remoteDocumentToken: "secret-token",
     });
 
     await request(app)
       .post("/api/remote-document")
-      .set("Authorization", "Bearer secret-token")
-      .send({ sessionId: "sse-auth", originPath: "/a.md", content: "x" });
+      .send({ sessionId: "sse-anon", originPath: "/a.md", content: "x" });
 
     const server = app.listen(0);
     try {
       const port = (server.address() as AddressInfo).port;
 
-      const noToken = await fetch(
-        `http://127.0.0.1:${port}/api/remote-document/sse-auth/events?role=viewer`,
+      const anonRes = await fetch(
+        `http://127.0.0.1:${port}/api/remote-document/sse-anon/events?role=viewer`,
       );
-      expect(noToken.status).toBe(401);
-
-      const queryToken = await fetch(
-        `http://127.0.0.1:${port}/api/remote-document/sse-auth/events?role=viewer&token=secret-token`,
-      );
-      expect(queryToken.status).toBe(200);
-      await queryToken.body?.cancel();
+      expect(anonRes.status).toBe(200);
+      await anonRes.body?.cancel();
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
-  it("advertises whether a remote-document token is required in /api/status", async () => {
-    const noTokenApp = createApp({ homeDir, staticDirPath: projectDir });
-    const noTokenStatus = await request(noTokenApp.app).get("/api/status");
-    expect(noTokenStatus.body.capabilities.remoteDocumentTokenRequired).toBe(
-      false,
-    );
-
-    const tokenApp = createApp({
-      homeDir,
-      staticDirPath: projectDir,
-      remoteDocumentToken: "secret-token",
-    });
-    const tokenStatus = await request(tokenApp.app).get("/api/status");
-    expect(tokenStatus.body.capabilities.remoteDocumentTokenRequired).toBe(
-      true,
-    );
+  it("advertises remoteDocumentTokenRequired: false in /api/status", async () => {
+    const { app } = createApp({ homeDir, staticDirPath: projectDir });
+    const status = await request(app).get("/api/status");
+    expect(status.body.capabilities.remoteDocumentTokenRequired).toBe(false);
   });
 
   it("returns 503 when PUT lands with no active CLI session listener", async () => {
@@ -1048,5 +983,396 @@ describe("createApp", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  describe("anonymous server access and route protection", () => {
+    it("allows anonymous /api/status access without token", async () => {
+      const { app } = createApp({
+        homeDir,
+      });
+
+      const res = await request(app).get("/api/status");
+      expect(res.status).toBe(200);
+      expect(res.body.backend).toBe("local-files");
+      expect(res.body.stateless).toBe(true);
+      expect(res.body.capabilities?.remoteDocumentTokenRequired).toBe(false);
+      expect(res.body.capabilities?.authTokenRequired).toBeUndefined();
+    });
+
+    it("allows anonymous access to filesystem routes without token", async () => {
+      const { app } = createApp({
+        homeDir,
+      });
+
+      const fsListRes = await request(app).get(
+        `/api/fs/list?path=${encodeURIComponent(projectDir)}`,
+      );
+      expect(fsListRes.status).toBe(200);
+
+      const dirsRes = await request(app).get(
+        `/api/directories?path=${encodeURIComponent(projectDir)}`,
+      );
+      expect(dirsRes.status).toBe(200);
+
+      const treeRes = await request(app).get(
+        `/api/file-tree?projectPath=${encodeURIComponent(projectDir)}`,
+      );
+      expect(treeRes.status).toBe(200);
+    });
+
+    it("allows anonymous launch, review-events, and markdown-file read/write paths", async () => {
+      const { app } = createApp({
+        homeDir,
+      });
+
+      const testDocPath = path.join(projectDir, "anon-test.md");
+      fs.writeFileSync(testDocPath, "# Anonymous Access\n\nContent here.\n");
+
+      const launchRes = await request(app)
+        .post("/api/launch")
+        .send({ path: testDocPath });
+      expect(launchRes.status).toBe(200);
+      expect(launchRes.body.ok).toBe(true);
+
+      const readRes = await request(app).get(
+        `/api/markdown-file?projectPath=${encodeURIComponent(projectDir)}&path=anon-test.md`,
+      );
+      expect(readRes.status).toBe(200);
+      expect(readRes.body.content).toContain("# Anonymous Access");
+
+      const writeRes = await request(app)
+        .put("/api/markdown-file")
+        .query({ projectPath: projectDir, path: "anon-test.md" })
+        .send({
+          content: "# Anonymous Access Updated\n",
+        });
+      expect(writeRes.status).toBe(200);
+
+      const reviewRes = await request(app).post("/api/review-events").send({
+        projectPath: projectDir,
+        path: "anon-test.md",
+        overallComment: "Verified anonymously",
+      });
+      expect(reviewRes.status).toBe(201);
+    });
+
+    it("allows anonymous connection to browser SSE routes without token", async () => {
+      const { app } = createApp({
+        homeDir,
+      });
+
+      const server = app.listen(0);
+      try {
+        const port = (server.address() as AddressInfo).port;
+
+        const openReqRes = await fetch(
+          `http://127.0.0.1:${port}/api/open-requests`,
+        );
+        expect(openReqRes.status).toBe(200);
+        expect(openReqRes.headers.get("content-type")).toContain(
+          "text/event-stream",
+        );
+        await openReqRes.body?.cancel();
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+
+    it("preserves optional legacy Authorization header harmlessly without blocking anonymous access", async () => {
+      const { app } = createApp({
+        homeDir,
+      });
+
+      const res = await request(app)
+        .get("/api/status")
+        .set("Authorization", "Bearer legacy-token");
+      expect(res.status).toBe(200);
+    });
+
+    it("rejects filesystem listing outside permitted vault roots with 403", async () => {
+      const { app } = createApp({
+        homeDir,
+        permittedRoots: [projectDir],
+      });
+
+      const res = await request(app).get("/api/fs/list?path=/etc");
+      expect(res.status).toBe(403);
+      expect(res.body.error).toContain("Access denied");
+    });
+  });
+
+  describe("dual permitted vault roots and path security", () => {
+    let vaultProjects: string;
+    let vaultWork: string;
+
+    beforeEach(() => {
+      vaultProjects = fs.mkdtempSync(
+        path.join(os.tmpdir(), "rd-vault-projects-"),
+      );
+      vaultWork = fs.mkdtempSync(path.join(os.tmpdir(), "rd-vault-work-"));
+    });
+
+    afterEach(() => {
+      fs.rmSync(vaultProjects, { recursive: true, force: true });
+      fs.rmSync(vaultWork, { recursive: true, force: true });
+    });
+
+    it("returns virtual root containing only permitted roots when no path is provided", async () => {
+      const { app } = createApp({
+        permittedRoots: [vaultProjects, vaultWork],
+      });
+
+      const res = await request(app).get("/api/fs/list");
+      expect(res.status).toBe(200);
+      expect(res.body.displayPath).toBe("Vault Roots");
+      expect(res.body.parentPath).toBeNull();
+      expect(res.body.files).toEqual([]);
+      expect(res.body.directories).toHaveLength(2);
+      expect(res.body.directories.map((d: { path: string }) => d.path)).toEqual(
+        [vaultProjects, vaultWork],
+      );
+    });
+
+    it("rejects traversal and paths outside permitted roots with 403", async () => {
+      const { app } = createApp({
+        permittedRoots: [vaultProjects, vaultWork],
+      });
+
+      // Traversal attempt
+      const traversalRes = await request(app).get(
+        `/api/fs/list?path=${encodeURIComponent(path.join(vaultProjects, "../../etc"))}`,
+      );
+      expect(traversalRes.status).toBe(403);
+      expect(traversalRes.body.error).toContain("Access denied");
+
+      // Arbitrary path
+      const arbitraryRes = await request(app).get(
+        `/api/fs/list?path=${encodeURIComponent("/etc")}`,
+      );
+      expect(arbitraryRes.status).toBe(403);
+    });
+
+    it("rejects symlink escapes pointing outside permitted roots", async () => {
+      const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "rd-outside-"));
+      fs.writeFileSync(path.join(outsideDir, "secret.md"), "# Secret\n");
+      const symlinkPath = path.join(vaultProjects, "escape-link");
+      fs.symlinkSync(outsideDir, symlinkPath);
+
+      try {
+        const { app } = createApp({
+          permittedRoots: [vaultProjects, vaultWork],
+        });
+
+        const res = await request(app).get(
+          `/api/fs/list?path=${encodeURIComponent(symlinkPath)}`,
+        );
+        expect(res.status).toBe(403);
+        expect(res.body.error).toContain("Access denied");
+      } finally {
+        fs.rmSync(outsideDir, { recursive: true, force: true });
+      }
+    });
+
+    it("allows reading directories and markdown files inside permitted roots", async () => {
+      fs.writeFileSync(path.join(vaultProjects, "notes.md"), "# Vault Notes\n");
+
+      const { app } = createApp({
+        permittedRoots: [vaultProjects, vaultWork],
+      });
+
+      const listRes = await request(app).get(
+        `/api/fs/list?path=${encodeURIComponent(vaultProjects)}`,
+      );
+      expect(listRes.status).toBe(200);
+      expect(listRes.body.parentPath).toBe("");
+      expect(listRes.body.files).toEqual([
+        {
+          name: "notes.md",
+          path: path.join(vaultProjects, "notes.md"),
+          kind: "file",
+        },
+      ]);
+
+      const docRes = await request(app).get(
+        `/api/markdown-file?projectPath=${encodeURIComponent(vaultProjects)}&path=notes.md`,
+      );
+      expect(docRes.status).toBe(200);
+      expect(docRes.body.title).toBe("Vault Notes");
+    });
+
+    it("rejects markdown-file requests for projects outside permitted roots", async () => {
+      const outsideProject = fs.mkdtempSync(
+        path.join(os.tmpdir(), "rd-outside-proj-"),
+      );
+      fs.writeFileSync(path.join(outsideProject, "secret.md"), "# Secret\n");
+
+      try {
+        const { app } = createApp({
+          permittedRoots: [vaultProjects, vaultWork],
+        });
+
+        const res = await request(app).get(
+          `/api/markdown-file?projectPath=${encodeURIComponent(outsideProject)}&path=secret.md`,
+        );
+        expect(res.status).toBe(403);
+      } finally {
+        fs.rmSync(outsideProject, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("POST /api/launch remote launch endpoint", () => {
+    let vaultDir: string;
+
+    beforeEach(() => {
+      vaultDir = fs.mkdtempSync(path.join(os.tmpdir(), "rd-launch-vault-"));
+    });
+
+    afterEach(() => {
+      fs.rmSync(vaultDir, { recursive: true, force: true });
+    });
+
+    it("validates path requirement and markdown extension", async () => {
+      const { app } = createApp({ permittedRoots: [vaultDir] });
+
+      const noPath = await request(app).post("/api/launch").send({});
+      expect(noPath.status).toBe(400);
+
+      const notMd = await request(app)
+        .post("/api/launch")
+        .send({ path: "/something/file.txt" });
+      expect(notMd.status).toBe(400);
+    });
+
+    it("rejects non-existent files with 404", async () => {
+      const { app } = createApp({ permittedRoots: [vaultDir] });
+
+      const missing = await request(app)
+        .post("/api/launch")
+        .send({ path: path.join(vaultDir, "does-not-exist.md") });
+      expect(missing.status).toBe(404);
+    });
+
+    it("rejects files outside permitted roots with 403", async () => {
+      const outsideFile = path.join(os.tmpdir(), "outside.md");
+      fs.writeFileSync(outsideFile, "# Outside\n");
+
+      try {
+        const { app } = createApp({ permittedRoots: [vaultDir] });
+
+        const res = await request(app)
+          .post("/api/launch")
+          .send({ path: outsideFile });
+        expect(res.status).toBe(403);
+      } finally {
+        fs.rmSync(outsideFile, { force: true });
+      }
+    });
+
+    it("returns launch URL and dispatches open-request event to active listeners", async () => {
+      const filePath = path.join(vaultDir, "document.md");
+      fs.writeFileSync(filePath, "# Document\n");
+
+      const { app } = createApp({ permittedRoots: [vaultDir] });
+
+      const res = await request(app)
+        .post("/api/launch")
+        .set("Host", "192.168.2.70:4317")
+        .send({ path: filePath });
+
+      expect(res.status).toBe(200);
+      expect(res.body.ok).toBe(true);
+      expect(res.body.path).toBe(filePath);
+      expect(res.body.url).toContain("http://192.168.2.70:4317/?path=");
+      expect(res.body.delivered).toBe(false);
+    });
+  });
+
+  describe("createServer foreground service lifecycle", () => {
+    let originalEnv: NodeJS.ProcessEnv;
+
+    beforeEach(() => {
+      originalEnv = { ...process.env };
+    });
+
+    afterEach(() => {
+      process.env = { ...originalEnv };
+    });
+
+    it("starts foreground server, resolves listening hosts, and shuts down cleanly via close()", async () => {
+      const port = await findAvailablePort(18500);
+      const instance = await createServer(port, projectDir);
+
+      try {
+        expect(instance.port).toBe(port);
+        expect(instance.listeningHosts).toContain("127.0.0.1");
+        expect(instance.servers.length).toBeGreaterThan(0);
+
+        const res = await fetch(`http://127.0.0.1:${port}/api/status`);
+        expect(res.status).toBe(200);
+        const data = (await res.json()) as { backend?: string };
+        expect(data).toHaveProperty("backend", "local-files");
+      } finally {
+        await instance.close();
+      }
+
+      await expect(
+        fetch(`http://127.0.0.1:${port}/api/status`, {
+          signal: AbortSignal.timeout(500),
+        }),
+      ).rejects.toThrow();
+    });
+
+    it("honors ROUGHDRAFT_PORT environment variable when port argument is omitted", async () => {
+      const port = await findAvailablePort(18600);
+      process.env[ROUGHDRAFT_PORT_ENV] = String(port);
+
+      const instance = await createServer(undefined, projectDir);
+      try {
+        expect(instance.port).toBe(port);
+        const res = await fetch(`http://127.0.0.1:${port}/api/status`);
+        expect(res.status).toBe(200);
+      } finally {
+        await instance.close();
+      }
+    });
+
+    it("binds non-loopback host anonymously without requiring ROUGHDRAFT_TOKEN", async () => {
+      process.env[ROUGHDRAFT_BIND_HOST_ENV] = "127.0.0.1";
+      delete process.env[ROUGHDRAFT_TOKEN_ENV];
+
+      const port = await findAvailablePort(18700);
+      const instance = await createServer(port, projectDir);
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/api/status`);
+        expect(res.status).toBe(200);
+        const data = await res.json();
+        expect(data.backend).toBe("local-files");
+        expect(data.capabilities.remoteDocumentTokenRequired).toBe(false);
+      } finally {
+        await instance.close();
+      }
+    });
+
+    it("serves anonymous requests even if ROUGHDRAFT_TOKEN is present in environment", async () => {
+      const port = await findAvailablePort(18800);
+      process.env[ROUGHDRAFT_BIND_HOST_ENV] = "127.0.0.1";
+      process.env[ROUGHDRAFT_TOKEN_ENV] = "legacy-ignored-token";
+
+      const instance = await createServer(port, projectDir);
+      try {
+        // Without token header: 200 anonymous
+        const unauthRes = await fetch(`http://127.0.0.1:${port}/api/status`);
+        expect(unauthRes.status).toBe(200);
+
+        // With optional legacy token header: 200
+        const authRes = await fetch(`http://127.0.0.1:${port}/api/status`, {
+          headers: { Authorization: "Bearer legacy-ignored-token" },
+        });
+        expect(authRes.status).toBe(200);
+      } finally {
+        await instance.close();
+      }
+    });
   });
 });

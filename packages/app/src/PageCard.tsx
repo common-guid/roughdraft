@@ -22,6 +22,7 @@ import {
 } from "./DocumentReviewRail";
 import { getPreferredCommentId, parseCommentIds } from "./document-comments";
 import { EditorContextMenu } from "./EditorContextMenu";
+import { MobileReviewBadge, MobileReviewDrawer } from "./MobileReviewDrawer";
 import {
   commentHighlightPluginKey,
   createEditorExtensions,
@@ -68,6 +69,10 @@ interface PageCardProps {
   onSaveControllerChange?: (controller: DocumentSaveController | null) => void;
   saveBlocked?: boolean;
   forceResetKey?: string | null;
+  onReviewSummaryChange?: (summary: {
+    comments: number;
+    suggestions: number;
+  }) => void;
 }
 
 interface PageCardEditorSurfaceProps {
@@ -88,6 +93,10 @@ interface PageCardEditorSurfaceProps {
   onSaveControllerChange?: (controller: DocumentSaveController | null) => void;
   saveBlocked?: boolean;
   forceResetKey?: string | null;
+  onReviewSummaryChange?: (summary: {
+    comments: number;
+    suggestions: number;
+  }) => void;
 }
 
 interface RichTextEditorSurfaceProps {
@@ -102,6 +111,10 @@ interface RichTextEditorSurfaceProps {
   backend: StorageBackend;
   onEditorReady?: (editor: Editor | null) => void;
   onCommentRailPresenceChange?: (hasCommentRailSpace: boolean) => void;
+  onReviewSummaryChange?: (summary: {
+    comments: number;
+    suggestions: number;
+  }) => void;
 }
 
 interface CodeEditorSurfaceProps {
@@ -601,6 +614,7 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
   backend,
   onEditorReady,
   onCommentRailPresenceChange,
+  onReviewSummaryChange,
 }: RichTextEditorSurfaceProps) {
   const editorRef = useRef<Editor | null>(null);
   const criticChangeFrameRef = useRef<number | null>(null);
@@ -621,10 +635,17 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
   );
   const [draftSuggestion, setDraftSuggestion] =
     useState<DraftSuggestionState | null>(null);
+  const [isReviewDrawerOpen, setIsReviewDrawerOpen] = useState(false);
   const [pendingFocusCommentId, setPendingFocusCommentId] = useState<
     string | null
   >(null);
   const [newCommentDraftIds, setNewCommentDraftIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (draftSuggestion) {
+      setIsReviewDrawerOpen(true);
+    }
+  }, [draftSuggestion]);
 
   const resolveFileUrl = useCallback(
     (path: string) => backend.resolveFileUrl(path),
@@ -1844,12 +1865,20 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
           TextSelection.create(currentEditor.state.doc, range.from, range.to),
         ),
       );
+      const anchor = findCommentAnchorElement(currentEditor, commentId);
+      if (anchor && typeof anchor.scrollIntoView === "function") {
+        anchor.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
       return;
     }
 
-    if (!findCommentAnchorElement(currentEditor, commentId)) return;
+    const anchor = findCommentAnchorElement(currentEditor, commentId);
+    if (!anchor) return;
 
     currentEditor.commands.focus(undefined, { scrollIntoView: false });
+    if (typeof anchor.scrollIntoView === "function") {
+      anchor.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
   }, []);
 
   const focusSuggestion = useCallback((changeId: string) => {
@@ -1868,6 +1897,12 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
         TextSelection.create(currentEditor.state.doc, range.from, range.to),
       ),
     );
+    const element = currentEditor.view.dom.querySelector<HTMLElement>(
+      `[data-critic-change-id="${changeId}"]`,
+    );
+    if (element && typeof element.scrollIntoView === "function") {
+      element.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
   }, []);
 
   const hasReviewRail = comments.size > 0 || criticChanges.length > 0;
@@ -1876,6 +1911,26 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
   const activeComments = activeCommentIds
     .map((commentId) => comments.get(commentId))
     .filter((comment): comment is CriticComment => Boolean(comment));
+  const suggestionCommentIds = useMemo(
+    () => new Set(criticChanges.flatMap((suggestion) => suggestion.commentIds)),
+    [criticChanges],
+  );
+  const standaloneCommentCount = useMemo(() => {
+    let count = 0;
+    for (const comment of comments.values()) {
+      if (!comment.parentCommentId && !suggestionCommentIds.has(comment.id)) {
+        count++;
+      }
+    }
+    return count;
+  }, [comments, suggestionCommentIds]);
+
+  useEffect(() => {
+    onReviewSummaryChange?.({
+      comments: standaloneCommentCount,
+      suggestions: criticChanges.length,
+    });
+  }, [criticChanges.length, onReviewSummaryChange, standaloneCommentCount]);
   const contentCardClass =
     "rounded-[0.75rem] border border-[#E9E9E8] dark:border-slate-800 bg-white dark:bg-card shadow-[0_18px_44px_rgba(57,47,38,0.08)] dark:shadow-[0_18px_44px_rgba(0,0,0,0.35)]";
   const documentShellClass = cn(
@@ -1970,6 +2025,9 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
                     ? undefined
                     : handleSuggestInsertion
                 }
+                onHighlight={
+                  interactionMode === "viewing" ? undefined : handleAddComment
+                }
               >
                 <div data-testid="rich-text-editor">
                   <EditorContent editor={editor} />
@@ -2007,6 +2065,49 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
           onSelectSuggestion={selectSuggestion}
           onFocusSuggestion={focusSuggestion}
           onHoverSuggestion={setHoveredChangeId}
+          pendingFocusCommentId={pendingFocusCommentId}
+          newCommentDraftIds={newCommentDraftIds}
+          onAutoFocusComment={(commentId) => {
+            setPendingFocusCommentId((current) =>
+              current === commentId ? null : current,
+            );
+          }}
+          draftSuggestion={draftSuggestion}
+          onDraftSuggestionTextChange={(text) => {
+            setDraftSuggestion((current) =>
+              current ? { ...current, text } : current,
+            );
+          }}
+          onApplyDraftSuggestion={applyDraftSuggestion}
+          onCancelDraftSuggestion={() => setDraftSuggestion(null)}
+          editor={editor}
+        />
+        <MobileReviewBadge
+          commentCount={standaloneCommentCount}
+          suggestionCount={criticChanges.length}
+          onClick={() => setIsReviewDrawerOpen(true)}
+        />
+        <MobileReviewDrawer
+          isOpen={isReviewDrawerOpen}
+          onClose={() => setIsReviewDrawerOpen(false)}
+          commentGroups={commentGroups}
+          comments={comments}
+          suggestions={criticChanges}
+          selectedCommentId={selectedCommentId}
+          selectedChangeId={selectedChangeId}
+          onDeleteComment={deleteComment}
+          onUpdateComment={(commentId, nextContent) => {
+            updateComment(commentId, (current) => ({
+              ...current,
+              content: nextContent,
+            }));
+          }}
+          onReplyComment={replyToComment}
+          onFocusComment={focusComment}
+          onAcceptSuggestion={acceptSuggestion}
+          onRejectSuggestion={rejectSuggestion}
+          onReplySuggestion={replyToSuggestion}
+          onFocusSuggestion={focusSuggestion}
           pendingFocusCommentId={pendingFocusCommentId}
           newCommentDraftIds={newCommentDraftIds}
           onAutoFocusComment={(commentId) => {
@@ -2115,6 +2216,7 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
   onSaveControllerChange,
   saveBlocked = false,
   forceResetKey = null,
+  onReviewSummaryChange,
 }: PageCardEditorSurfaceProps) {
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inFlightSaveRef = useRef<Promise<ManualSaveResult> | null>(null);
@@ -2376,6 +2478,7 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
       onCommentRailPresenceChange={onCommentRailPresenceChange}
       backend={backend}
       onEditorReady={onEditorReady}
+      onReviewSummaryChange={onReviewSummaryChange}
     />
   );
 });
@@ -2398,6 +2501,7 @@ export function PageCard({
   onSaveControllerChange,
   saveBlocked,
   forceResetKey,
+  onReviewSummaryChange,
 }: PageCardProps) {
   const [saveState, setSaveState] = useState<DocumentSaveState>("saved");
 
@@ -2425,6 +2529,7 @@ export function PageCard({
         onSaveControllerChange={onSaveControllerChange}
         saveBlocked={saveBlocked}
         forceResetKey={forceResetKey}
+        onReviewSummaryChange={onReviewSummaryChange}
       />
     </div>
   );
